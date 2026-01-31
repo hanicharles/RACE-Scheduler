@@ -1,0 +1,89 @@
+from datetime import datetime, timedelta
+from typing import Optional
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from dotenv import load_dotenv
+import os
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+from app import models
+from app.database import get_db
+from jose.exceptions import ExpiredSignatureError, JWTClaimsError
+from sqlalchemy.orm import joinedload
+
+load_dotenv()
+
+SECRET_KEY = os.getenv("SECRET_KEY")
+ALGORITHM = os.getenv("ALGORITHM")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES"))
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/users/login")
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def verify_password(plain_password, hashed_password):
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password):
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=15))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def create_reset_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=15))
+    to_encode.update({"exp": expire, "scope": "reset"})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def verify_reset_token(token: str):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        email: str = payload.get("sub")
+        scope: str = payload.get("scope")
+        if email is None or scope != "reset":
+            return None
+        return email
+    except JWTError:
+        return None
+
+def decode_access_token(token: str):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        return payload
+    except ExpiredSignatureError:
+        # Token expired
+        raise HTTPException(status_code=401, detail="Token has expired")
+    except JWTClaimsError:
+        # Invalid claims in token
+        raise HTTPException(status_code=401, detail="Invalid token claims")
+    except JWTError:
+        # General token decoding error
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> models.User:
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+
+    payload = decode_access_token(token)
+    email: str = payload.get("sub")
+
+    if not email:
+        raise HTTPException(status_code=401, detail="Token payload missing subject (sub)")
+
+    # ✅ Ensure role and permissions are eagerly loaded
+    user = (
+        db.query(models.User)
+        .options(joinedload(models.User.role).joinedload(models.Role.permissions))
+        .filter(models.User.email == email)
+        .first()
+    )
+
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found for provided token")
+
+    return user
